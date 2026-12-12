@@ -148,6 +148,11 @@ export const validateExperts = (data, expectedLanguageCodes = null) => {
           `experts['${code}'].experts[${idx}].region must be a non-empty string`
         );
       }
+      if (typeof expert.evidence !== "string" || expert.evidence.trim().length < 10) {
+        errors.push(
+          `experts['${code}'].experts[${idx}].evidence must be at least 10 characters (concrete public anchor such as a named book, org/role, project, or URL)`
+        );
+      }
     });
   }
 

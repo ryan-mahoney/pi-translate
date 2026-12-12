@@ -1,166 +1,155 @@
 ---
 name: pi-translate
-description: Translate Markdown/large content files or structured JSON files into one or more target languages using macro context analysis, real regional domain experts, optional canonical glossaries, 3-stage per-segment terminology localization with ±1 sliding context, smart JSON chunking, SQLite resume, and deterministic preservation gates. Use when the user asks to translate a JSON file, locale file, documentation, book chapter, or large content file.
-argument-hint: "<source-file> --to <es:Spanish,fr:French> [--voice '...'] [--out-dir <dir>] [--format-preset standard|pandoc-typst|plain] [--runner subagents|api]"
+description: Translate Markdown, prose, documentation, book chapters, or structured JSON (locale/i18n files, content datasets) into one or more languages with a resumable, gated pipeline - whole-document analysis, 3 real regional domain experts per language, an optional reusable glossary, per-segment term localization with neighbouring context, smart JSON chunking, and deterministic preservation checks. Use when the user asks to translate or localize a file, a locale file, docs, or a book, or to resume a pi-translate run.
 license: MIT
+compatibility: Requires Node.js >= 22.5 (built-in node:sqlite). pi-subagents is optional; API mode needs an OpenAI-compatible endpoint.
 ---
 
-# pi-translate — Context-Aware Translation Orchestrator
+# pi-translate — context-aware translation orchestrator
 
-Drive a high-craft, meaning-preserving translation of a Markdown/prose document or structured JSON file from start to verified output.
+You drive one translation run from source file to verified output. **The CLI owns state** (`config.json`, `status.json`, the SQLite queue `translation.db`, splitting, reassembly, gates). **You and your workers own craft** (analysis, experts, terminology, translation).
 
-**Core principle:** Code owns state (`status.json`, SQLite job queue `translation.db`, splitting, reassembly, and preservation gates). You and your subagent workers own translation craft (macro analysis, real regional experts, terminology localization, and natural meaning-preserving translation).
+Never edit `status.json`, `config.json`, or `translation.db` by hand, and never hand-write the final translated files. Only CLI commands mutate a run.
 
-## Resolving the CLI
+Typical requests: `/skill:pi-translate docs/guide.md --to es,ja --voice "friendly, precise" --out-dir docs/i18n`, or "translate `locales/en.json` into German and Brazilian Portuguese". Every option below is a CLI `init` flag except `--runner subagents|api`, which only selects the translate mode in section 4 and must not be passed to the CLI.
 
-Resolve `CLI` once at the start of the run:
-- If `pi-translate` is on `PATH`, use `pi-translate`.
-- Otherwise invoke the bundled entrypoint directly relative to this skill file:
-  `node <path-to-this-skill-dir>/../../bin/pi-translate.mjs`
+## 1. Resolve the CLI
 
-Never edit `status.json` or `translation.db` by hand — only CLI commands (`init`, `prepare`, `submit`, `batch save`, `assemble`, `gate`) mutate run state.
+The CLI ships in the same package as this skill, two directories above this file's folder. Resolve once, then use the full command in every shell call (shell variables do not persist between tool calls):
 
-## Step 0 — Start or Resume a Run
+1. **Bundled (preferred, always version-matched):** `node <dir-of-this-SKILL.md>/../../bin/pi-translate.mjs` — use the absolute path Pi gave you for this skill. Works for `pi install npm:…`, `pi install git:…`, and `pi install <local-path>`.
+2. Otherwise, if `command -v pi-translate` succeeds, use `pi-translate`.
+3. Otherwise, inside a project that has it as a dev dependency: `npx --no-install pi-translate`.
 
-Determine from the user's request:
-- `source-file` (Markdown, plain text, or JSON)
-- `to` target languages (`es:Spanish,fr:French` — standard ISO codes like `es,fr,ja` also auto-expand)
-- Optional: `--from <source language>` (default `English`), `--voice "<author tone>"`, `--format-preset standard|pandoc-typst|plain` or `--format-guide <path>`, `--glossary <existing.json>` or `--skip-glossary`, `--out-dir <dir>`, `--work-dir <dir>` (default `.pi-translate/<slug>`).
+Check with `<CLI> presets --json` (expect `{"presets":["standard","pandoc-typst","plain"]}`). If Node is older than 22.5, stop and tell the user. Below, `CLI` means the resolved command.
 
-Check whether `<work-dir>/status.json` already exists:
-- **If it exists:** Resume! Never call `init` on an existing run. Inspect with:
-  ```bash
-  $CLI status --work-dir <work-dir> --json
-  ```
-- **If it does not exist:** Initialize:
-  ```bash
-  $CLI init <source-file> --to "<langs>" --work-dir <work-dir> [--out-dir <dir>] [--voice "..."] [--format-preset standard] [--glossary <path> | --skip-glossary] --json
-  ```
+Always pass `--json` and parse stdout. stdout is clean JSON; ignore anything on stderr such as Node's SQLite `ExperimentalWarning`. Exit codes: `0` ok, `1` failed (body has `ok:false` with `reason`/`errors`), `2` usage error.
 
-## Orchestration Loop
+## 2. Start or resume
 
-Repeat until `next` reports `complete: true`:
+From the request, collect:
 
-```bash
-$CLI next --work-dir <work-dir> --json
-```
+| Input | Flag | Default |
+|---|---|---|
+| Source file (`.json` → JSON mode, anything else → Markdown/prose) | positional | — |
+| Targets: `es:Spanish,fr:French`, or bare ISO codes `es,ja,pt-br,zh-tw` | `--to` | required |
+| Source language name | `--from` | `English` |
+| Author voice / tone | `--voice` | none |
+| Formatting rules (Markdown only) | `--format-preset standard\|pandoc-typst\|plain` or `--format-guide <file.md>` | `standard` |
+| Glossary | `--glossary <existing glossary.json>` (imports, marks step done) or `--skip-glossary` | generate one |
+| JSON chunk size in bytes (`0` = top-level keys only) | `--max-chunk-bytes` | `8000` |
+| Where to copy final files | `--out-dir` | none (outputs stay in `<work-dir>/artifacts/`) |
+| Run directory | `--work-dir` | `.pi-translate/<source-file-slug>` |
 
-- If `complete: true` → jump to **Completion**.
-- If `ok: false` (`reason: "task-failed"`) → **Stop immediately.** Report the failed step and gate diagnostics to the user. Never bypass or hand-edit `status.json`.
-- Otherwise execute the returned `step`, then gate it with:
-  ```bash
-  $CLI gate --work-dir <work-dir> --step <step> --json
-  ```
-  - Exit 0 marks the step `done`.
-  - Non-zero returns exact `errors`, `missingArtifacts`, and `checks`. Fix the named issue and re-gate (locked after 3 consecutive failures; recovery requires explicit `--force` after fixing).
+Pick `--format-preset pandoc-typst` when the source contains `` `{=typst}` ``, `::: ` fenced divs, or `{#fig-…}` attributes; `plain` for transcripts or plain text. Pass an explicit `--work-dir` when two sources share a basename (e.g. several `en.json` files).
 
----
+Then:
 
-### Step 1: `analyze` (LLM)
+- If `<work-dir>/status.json` exists → **resume**: run `CLI status --work-dir <work-dir> --json` and go to the loop. Never run `init` on an existing run (it refuses with `reason: "workdir-exists"`).
+- Otherwise → `CLI init <source-file> --to "<langs>" --work-dir <work-dir> [options] --json`.
 
-Build macro understanding of the entire file before translating a single line.
+Outputs are named `<stem>-<code><ext>` (e.g. `guide-es.md`, `en-fr.json`). If the user wants another name (such as `locales/fr.json`), copy the verified output after completion.
 
-1. Fetch the exact prompt:
-   ```bash
-   $CLI prompt --work-dir <work-dir> --step analyze --json
-   ```
-2. Run the prompt (via a fresh subagent or directly in your session), producing valid JSON (`summary.json` for Markdown, `analysis.json` for JSON).
-3. Submit and gate:
-   ```bash
-   $CLI submit --work-dir <work-dir> --step analyze --file <tmp-analysis.json> --json
-   $CLI gate --work-dir <work-dir> --step analyze --json
-   ```
+## 3. The loop
 
-### Step 2: `experts` (LLM)
-
-Identify **3 real, verifiable native-speaking thought leaders** per target language whose domain expertise informs cultural framing and natural terminology.
-
-1. Fetch per-language prompts:
-   ```bash
-   $CLI prompt --work-dir <work-dir> --step experts --json
-   ```
-2. Run each language prompt (sequentially or in parallel subagents — one per target language). Verify every expert is a real person (never fictional personas) with a substantive `known_for` (≥10 chars) and `region`.
-3. Combine into one JSON object keyed by `language_code` (`{ "es": { "language": "Spanish", "experts": [...] }, ... }`), then submit and gate:
-   ```bash
-   $CLI submit --work-dir <work-dir> --step experts --file <tmp-experts.json> --json
-   $CLI gate --work-dir <work-dir> --step experts --json
-   ```
-
-### Step 3: `glossary` (LLM — optional)
-
-Skipped automatically if `--skip-glossary` was passed, or already `done` if `--glossary <path>` was imported.
-
-1. Fetch the glossary prompt:
-   ```bash
-   $CLI prompt --work-dir <work-dir> --step glossary --json
-   ```
-2. Produce canonical source→target mappings for recurring domain terms, product names, and coined phrases across all target languages.
-3. Submit and gate:
-   ```bash
-   $CLI submit --work-dir <work-dir> --step glossary --file <tmp-glossary.json> --json
-   $CLI gate --work-dir <work-dir> --step glossary --json
-   ```
-   *(Tip: for multi-chapter books or multi-file repos, pass `<work-dir>/artifacts/glossary.json` to subsequent runs via `--glossary` so terminology stays 100% consistent across files.)*
-
-### Step 4: `prepare` (Deterministic)
-
-Split the document into typed segments with ±1 sliding context (Markdown) or smart-chunked JSON units, enqueue in SQLite (`translation.db`), and auto-complete non-translatable passthrough units (code blocks, images, YAML frontmatter, directives, numbers, booleans, nulls).
+Repeat until `complete: true`:
 
 ```bash
-$CLI prepare --work-dir <work-dir> --json
-$CLI gate --work-dir <work-dir> --step prepare --json
+CLI next --work-dir <work-dir> --json
 ```
 
-### Step 5: `translate` (Pi Subagents by default, or optional High-Concurrency API Runner)
-
-Choose execution strategy:
-
-#### Mode A — Pi Subagent Workers (Default — zero extra API keys needed)
-
-1. If resuming an interrupted session, reclaim any stale `processing` jobs on the first claim with `--reset-stale`.
-2. Claim batches of pending jobs:
-   ```bash
-   $CLI batch claim --work-dir <work-dir> --size 6 --json > <work-dir>/logs/batch-1.json
-   ```
-   - Repeat claiming disjoint batches (e.g. 2–4 batches in parallel if there are many pending jobs; each claim atomically marks those jobs `processing`).
-   - Stop claiming when `jobs.length === 0`.
-3. Dispatch one focused Pi subagent per claimed batch (using `pi-translate-worker` or `worker`/`delegate` if `pi-subagents` is available, or running sequentially inline if subagents are unavailable). Give each worker ONLY:
-   - The path to its claimed batch JSON file (`<work-dir>/logs/batch-<N>.json`)
-   - The path to the worker reference guide:
-     - Markdown/content mode: `references/worker-content.md` (relative to this skill)
-     - JSON mode: `references/worker-json.md` (relative to this skill)
-   - The output path to write its results JSON (`<work-dir>/logs/batch-<N>-results.json`)
-4. As each worker finishes, save its validated results into SQLite:
-   ```bash
-   $CLI batch save --work-dir <work-dir> --file <work-dir>/logs/batch-<N>-results.json --json
-   ```
-   - `batch save` immediately validates JSON key/type/array-length preservation and non-empty strings. If any items are in `rejected[]`, repair only those rejected items and re-save.
-5. Repeat claim → translate → save until `pending == 0` and `processing == 0` in `$CLI status --work-dir <work-dir> --json`, then gate:
-   ```bash
-   $CLI gate --work-dir <work-dir> --step translate --json
-   ```
-
-#### Mode B — Optional Direct OpenAI-Compatible API Runner (for huge files)
-
-When the user explicitly asks for high-concurrency API execution (or provides `--runner api` / API env vars like `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, or `PI_TRANSLATE_API_BASE` + `PI_TRANSLATE_MODEL`):
+- `complete: true` → go to **Completion**.
+- `ok: false, reason: "task-failed"` → **stop**. Report `failedTasks` and the last gate diagnostics to the user. A step locks after 3 consecutive gate failures. Only after the cause is fixed, and only if the user agrees, unlock it with `CLI reset --work-dir <work-dir> --step <step> --json` (or re-gate with `--force`).
+- Otherwise run the returned `step` as described below, then gate it:
 
 ```bash
-$CLI run --work-dir <work-dir> --jobs-only --concurrency 15 --json
-$CLI gate --work-dir <work-dir> --step translate --json
+CLI gate --work-dir <work-dir> --step <step> --json
 ```
 
-### Step 6: `assemble` (Deterministic + Mechanical Preservation Gates)
+Exit `0` marks the step `done`. Non-zero returns `errors`, `missingArtifacts`, and `checks[].findings`; fix exactly what they name and gate again.
 
-Reconstruct every target-language output in exact original order and run all mechanical checks (`db-completeness`, `experts-contract`, and `json-preservation` or `markdown-preservation`):
+## 4. Steps
+
+### `analyze`, `experts`, `glossary` — macro LLM steps
+
+All three follow the same pattern:
 
 ```bash
-$CLI assemble --work-dir <work-dir> --json
-$CLI gate --work-dir <work-dir> --step assemble --json
+CLI prompt --work-dir <work-dir> --step <step> --json > <work-dir>/logs/prompt-<step>.json
+# produce the artifact JSON (see below) and save it to <work-dir>/logs/<step>.json
+CLI submit --work-dir <work-dir> --step <step> --file <work-dir>/logs/<step>.json --json
+CLI gate   --work-dir <work-dir> --step <step> --json
 ```
 
-## Completion
+The prompt file has `prompts[]`, each with `system` and `user` text (and `language_code` for experts). Follow the system and user text exactly and output only the JSON they ask for. You may do this yourself, or for a large source hand a fresh subagent the prompt file path and the output path so the full document stays out of your context. `submit` validates the schema and tells you precisely what is wrong.
 
-Verify `$CLI status --work-dir <work-dir> --json` shows every step `done` (or `skipped` for optional `glossary`) and `complete == total` in SQLite. Report:
-- Output file paths (in `<work-dir>/artifacts/` and `--out-dir` if specified)
-- Target languages, total units translated vs. passthrough
-- Where `experts.json` and `glossary.json` live (so the user can inspect or reuse the glossary on additional files)
+- **`analyze`** → `summary.json` (Markdown: `title`, `source_filename`, `main_themes[1-10]`, `key_points[]`, `section_summaries[{section, summary}]`, `overall_summary` ≥ 40 chars) or `analysis.json` (JSON: `domain`, `main_themes[2-8]`, `key_concepts[]`, `overall_summary` ≥ 40 chars). Read the whole source before writing it.
+- **`experts`** → one prompt per language. Combine the answers into a single object keyed by language code: `{ "es": { "language": "Spanish", "experts": [ {name, known_for, region, evidence}, ×3 ] }, … }`. Each expert must be a **real, verifiable** native-speaking practitioner, author, or academic in the document's domain from that language's region. Never invent people. `known_for` must be concrete (≥ 10 chars), and `evidence` must be one public anchor someone could check: a named book, an organization and role, a project, or a URL. When a web search tool is available, search every expert before submitting and replace anyone whose name and anchor you cannot confirm. Prefer distinctive, well-documented people over common names with generic bios.
+- **`glossary`** (skipped automatically with `--skip-glossary`; already done with `--glossary`) → `{ "terms": [ { "source_term", "translations": { "<code>": "…" } , "notes"? } ] }` covering recurring domain terms, product names, and coined phrases, with a translation for **every** target code. Keep product and brand names untranslated unless they have an established localized form.
+
+### `prepare` — deterministic
+
+```bash
+CLI prepare --work-dir <work-dir> --json
+CLI gate --work-dir <work-dir> --step prepare --json
+```
+
+Splits the source into jobs in `translation.db`. Frontmatter, fenced code, standalone images and directives (Markdown), and string-free values (JSON) are copied through without translation. Report `translatableJobs` and `passthroughJobs` to the user.
+
+### `translate` — choose a mode
+
+**Mode A — Pi workers (default; uses the current Pi model, no extra keys).**
+
+1. Claim a batch. Each claim atomically marks its jobs `processing`, so successive claims are disjoint:
+   ```bash
+   CLI batch claim --work-dir <work-dir> --size <N> --json > <work-dir>/logs/batch-<k>.json
+   ```
+   Use `--size` 4–8 for Markdown segments and 3–6 for JSON chunks. Stop claiming when `jobs` is empty. Claim 2–4 batches up front when many jobs are pending.
+2. Hand each batch to one worker, giving it exactly three absolute paths: the batch file, the worker guide, and the results path `<work-dir>/logs/batch-<k>-results.json`. The worker guide is `references/worker-content.md` (Markdown/prose) or `references/worker-json.md` (JSON) in this skill's folder.
+   - With pi-subagents, use the bundled **`pi-translate-worker`** agent and run batches in parallel. Running this skill authorizes that delegation: if only the `subagents_enable` loader is visible, call it first. If `pi-translate-worker` is not listed, use `delegate` with the same three paths.
+   - Without subagents, translate each batch yourself: read the guide once, then the batch, and write the results file.
+3. Save each results file as soon as it exists:
+   ```bash
+   CLI batch save --work-dir <work-dir> --file <work-dir>/logs/batch-<k>-results.json --json
+   ```
+   Exit `1` lists `rejected[]` items with reasons: unknown `job_id`, empty text, text left in the source language, `verified_language` that is not the target, dropped or altered placeholders (`{{var}}`, `{count}`, `%s`, `%d`, `${var}`), or JSON key/type/array-length drift. Fix only those entries (yourself or by re-dispatching them) and save again. Re-saving accepted items is harmless.
+4. Repeat until `CLI status --work-dir <work-dir> --json` shows `db.pending == 0` and `db.processing == 0`, then gate `translate`.
+
+If you resume after an interruption and jobs are stuck in `processing` with no worker running, run `CLI reset --work-dir <work-dir> --stale --json` (or add `--reset-stale` to the first claim). It returns *every* `processing` job to `pending`, so never do it while workers are still in flight. Jobs that exhausted their retries show as `failed`; `CLI reset --work-dir <work-dir> --failed --json` makes them claimable again.
+
+**Mode B — direct API runner (optional; for very large files or when the user asks for it).**
+Use it when the user passes `--runner api` or asks for API/high-concurrency execution. It needs credentials in the environment: `PI_TRANSLATE_API_BASE` + `PI_TRANSLATE_MODEL` (+ `PI_TRANSLATE_API_KEY`, optional `PI_TRANSLATE_FAST_MODEL`), or one of `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`. Local endpoints (`http://localhost…`) need no key.
+
+```bash
+CLI run --work-dir <work-dir> --jobs-only --concurrency 15 --json   # translate pending jobs only
+CLI gate --work-dir <work-dir> --step translate --json
+```
+
+`CLI run --work-dir <work-dir> --json` (without `--jobs-only`) runs every remaining step through the API, gating each one. Per-call overrides: `--model`, `--fast-model`, `--api-base`, `--api-key`, `--max-retries`. Per-stage JSONL logs go to `<work-dir>/logs/` (`api-run.jsonl`, `term-extraction.jsonl`, `term-localization.jsonl`, `translation.jsonl`). If `--jobs-only` reports `failed > 0`, read `translation.jsonl`, then re-run it (failed jobs retry) or finish those jobs in Mode A.
+
+### `assemble` — deterministic, with preservation gates
+
+```bash
+CLI assemble --work-dir <work-dir> --json
+CLI gate --work-dir <work-dir> --step assemble --json
+```
+
+The gate checks DB completeness and the experts contract, then either JSON preservation (valid JSON; identical key paths, array lengths and non-string values; placeholders intact; strings actually translated; no over-escaping) or Markdown preservation (non-empty and actually translated; every passthrough block verbatim; footnote markers, definitions and link URLs intact; placeholders intact; with `pandoc-typst`, also `#index[…]`{=typst}, `{=typst}`, `:::` balance and `{#fig-…}` markers). If it fails, fix the named jobs (re-translate them via a corrected results file and `batch save`), re-run `assemble`, and gate again.
+
+`CLI verify --work-dir <work-dir> --json` runs the same checks read-only at any time without touching `status.json`.
+
+## 5. Completion
+
+Confirm `next` returns `complete: true` (and, if you repaired anything by hand, that `CLI verify --work-dir <work-dir> --json` returns `ok: true`), then report:
+
+- each output path (`<work-dir>/artifacts/<stem>-<code><ext>`, plus copies in `--out-dir`);
+- languages, translated vs. passthrough job counts, and any items you repaired;
+- where `experts.json` and `glossary.json` live.
+
+## Multi-file projects and books
+
+Translate files one run at a time, each with its own `--work-dir`. After the first run, pass its `<work-dir>/artifacts/glossary.json` to every later run with `--glossary` so terminology stays identical across chapters or locale files. The glossary must contain translations for every target code of the later run. Keep the same `--voice` and format preset across the set.
+
+## Custom formatting guides
+
+For MDX, AsciiDoc, Hugo/Jekyll shortcodes, or house style rules, write a short Markdown guide ("When you see X, do Y; example → result") and pass `--format-guide <file>`. It replaces the preset and is snapshotted into the run at `init`.

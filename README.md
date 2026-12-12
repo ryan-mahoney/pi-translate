@@ -1,159 +1,212 @@
 # pi-translate
 
-**Context-aware, meaning-preserving LLM translation for Markdown/large content files and structured JSON — orchestrated by a simple Pi skill or standalone CLI.**
+**Context-aware, meaning-preserving LLM translation for Markdown/large content files and structured JSON — driven by a Pi skill or a standalone CLI.**
 
-Zero runtime dependencies (built on Node.js native `node:sqlite` and `fetch`). Drop it into any repository via `pi install` or `npm install -D`.
+Zero runtime dependencies (Node.js ≥ 22.5, built-in `node:sqlite` and `fetch`). Add it to any repository with `pi install` or `npm install -D`.
 
 ---
 
 ## Why not just ask an LLM to "translate this file"?
 
-Translating a 15-page Markdown chapter or a 2,000-line JSON file in one prompt breaks down fast:
-- Long outputs get truncated, drop sections, or silently drift back into the source language.
-- Splitting naively into chunks destroys thematic coherence and causes key technical terms to be translated three different ways across paragraphs.
-- Generic "you are a translator" prompts produce stilted, literal translations instead of domain-idiomatic prose.
-- Structured JSON files suffer broken escaping (`\\\"`), translated object keys, dropped array elements, or mutated numbers/booleans.
+Translating a 15-page chapter or a 2,000-line locale file in one prompt breaks down fast:
 
-**`pi-translate`** solves this with a deterministic, resumable 6-stage pipeline:
+- Long outputs get truncated, drop sections, or drift back into the source language.
+- Naive chunking loses thematic coherence, so a key term gets three different translations.
+- Generic "you are a translator" prompts produce stilted, literal prose instead of the idiom practitioners actually use.
+- JSON comes back with translated keys, dropped array elements, mutated numbers, broken placeholders, or over-escaped quotes (`\\\"`).
 
-1. **Macro Analysis (`analyze`)** — Reads the whole document or JSON first to extract domain, themes, narrative arc, and key concepts (`summary.json` / `analysis.json`).
-2. **Real Regional Domain Experts (`experts`)** — Identifies **3 real, verifiable native-speaking thought leaders** per target language grounded in the document's domain (`experts.json`) to anchor cultural framing and domain vocabulary.
-3. **Optional Canonical Glossary (`glossary`)** — Locks consistent translations for recurring terms, product names, and coined phrases (`glossary.json`) — reusable across chapters or multiple files via `--glossary`.
-4. **Smart Decomposition & Passthrough (`prepare`)** —
-   - **Markdown / Prose:** Splits into typed segments with a **±1 sliding context window** (`preceding_context`, `following_context`) while keeping YAML frontmatter and fenced code blocks (even with blank lines) intact. Code blocks, images, frontmatter, and directives pass through verbatim with zero LLM calls.
-   - **JSON:** Decomposes by top-level key and automatically subdivides oversized nested objects or arrays (`--max-chunk-bytes`, default 8 KB) into lossless reassemblable chunks. Numbers, booleans, nulls, and string-free subtrees pass through verbatim.
-5. **Context-Enriched Resumable Translation (`translate`)** —
-   - **Markdown / Prose:** Runs a **3-stage per-segment pipeline** — *(A) Term extraction → (B) Regional term localization guided by experts + glossary → (C) Meaning-preserving translation* with ±1 context, author voice, pluggable formatting guide, and language self-verification.
-   - **JSON:** Translates string values only with strict key/type/placeholder preservation, escape sanitization (`\\\"` → `\"`), and immediate structural diff validation before persisting to SQLite.
-   - All progress persists in a WAL-mode **SQLite queue (`translation.db`)** — kill and resume anytime with zero duplicate work.
-6. **Deterministic Reassembly & Preservation Gates (`assemble` + `gate`)** — Reassembles in exact original order, checks `gaps == 0`, and enforces mechanical gates (`db-completeness`, `experts-contract`, deep `json-preservation`, and `markdown-preservation`) with 3-strike lockout protection.
+`pi-translate` runs a deterministic, resumable six-step pipeline instead:
+
+| Step | Kind | What happens |
+|---|---|---|
+| `analyze` | LLM | Reads the **whole** file first: themes, key points, section summaries (`summary.json`) or domain and key concepts (`analysis.json`). |
+| `experts` | LLM | Names **3 real, verifiable native-speaking domain experts** per target language, each with a checkable public `evidence` anchor (`experts.json`), to anchor regional vocabulary and register. |
+| `glossary` | LLM, optional | Locks canonical translations for recurring terms and names (`glossary.json`); reusable across chapters and files. |
+| `prepare` | code | Splits Markdown into typed segments with a **±1 neighbouring-segment context window**, or JSON into smart byte-bounded chunks; queues them in SQLite. Frontmatter, code, images, directives, and string-free JSON pass through untouched. |
+| `translate` | LLM | Markdown: per segment, **(A) term extraction → (B) regional term localization → (C) translation with self-verification**. JSON: string values only, with an immediate structural diff before anything is saved. Pi subagents by default, or a high-concurrency API runner. |
+| `assemble` | code | Rebuilds every language in original order and runs mechanical preservation gates. |
+
+Every step is **gated**: `gate` validates its outputs and is the only thing that advances `status.json`. Three consecutive failures lock the step until a human intervenes (`reset --step` or `gate --force`). All work lives in a per-run directory, so you can kill the process and resume with no duplicate work.
 
 ---
 
-## Install in Any Project
+## Install
 
-### Option 1: As a Pi Package (Recommended for Pi users)
+### As a Pi package (skill + worker agent)
 
 ```bash
+# for you, in every project (writes ~/.pi/agent/settings.json)
 pi install git:github.com/ryan-mahoney/pi-translate
-# or once published to npm:
-# pi install npm:pi-translate
+pi install npm:pi-translate            # once published to npm
+
+# for one project only (writes .pi/settings.json, which you can commit)
+pi install -l git:github.com/ryan-mahoney/pi-translate@v0.1.0
+pi install -l /abs/path/to/pi-translate  # a local checkout (loaded in place, not copied)
+
+# try it once without installing
+pi -e git:github.com/ryan-mahoney/pi-translate
 ```
 
-Then ask Pi naturally in any project:
+A project-local install is just a `packages` entry in `.pi/settings.json`. Pi loads project packages only after you trust the project.
 
-> "Translate `docs/getting-started.md` into Spanish and Japanese with a clear, friendly developer tone and put the outputs in `docs/i18n/`."
+```json
+{
+  "packages": ["git:github.com/ryan-mahoney/pi-translate@v0.1.0"]
+}
+```
 
-> "Translate `locales/en.json` into German, French, and Brazilian Portuguese."
+The package provides:
 
-Or invoke the skill directly with `/skill:pi-translate`.
+- the **`pi-translate` skill** (`skills/pi-translate/SKILL.md`), and
+- the **`pi-translate-worker` agent** (`agents/pi-translate-worker.md`), which [pi-subagents](https://github.com/nicobailon/pi-subagents) discovers through `"pi": { "subagents": { "agents": ["./agents"] } }` in `package.json`. Without pi-subagents the skill falls back to the generic `delegate` agent or translates inline.
 
-By default, the Pi orchestrator dispatches work to **Pi subagents** (or runs inline if subagents aren't installed) — **no extra API keys or SDK setup required**. For huge books or multi-megabyte JSON files, you can opt into the high-concurrency OpenAI-compatible API runner (`--runner api`).
+The skill calls the CLI bundled next to it (`bin/pi-translate.mjs`), so no global install or `PATH` setup is needed.
 
-### Option 2: As an npm CLI / DevDependency (Works without Pi)
+### As an npm dev dependency (CLI + JS API, no Pi required)
 
 ```bash
 npm install -D pi-translate
-# or run via npx:
 npx pi-translate --help
 ```
 
-Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `fetch` — zero native builds, zero external dependencies).
+Pi does not load skills from `node_modules` on its own. To pin the version in `package.json` **and** use the skill, point the project settings at the installed copy. Relative paths resolve from the `.pi/` directory:
+
+```json
+{
+  "packages": ["../node_modules/pi-translate"]
+}
+```
 
 ---
 
-## Quickstart (CLI + Direct API Mode)
+## Use it from Pi
+
+Ask in plain language:
+
+> Translate `docs/getting-started.md` into Spanish and Japanese with a clear, friendly developer tone, and put the results in `docs/i18n/`.
+
+> Translate `locales/en.json` into German, French, and Brazilian Portuguese.
+
+> Translate `book/04-feedback-loops.md` into Spanish using the pandoc-typst preset and reuse the glossary from chapter 3.
+
+Or call the skill directly:
+
+```text
+/skill:pi-translate docs/guide.md --to es:Spanish,ja:Japanese --voice "friendly, precise" --out-dir docs/i18n
+```
+
+The orchestrator runs the pipeline, dispatches claimed batches to `pi-translate-worker` subagents in parallel, saves and validates each result, and reports the output paths. Interrupt it at any point and ask it to resume; it picks up from `status.json` and the SQLite queue.
+
+Add `--runner api` to the request to translate through the API runner below instead of Pi subagents.
+
+---
+
+## Use it from the CLI (API mode)
 
 ```bash
-# 1. Initialize a Markdown or JSON translation run
-pi-translate init examples/sample-article.md \
+# 1. Create a run (Markdown/prose or JSON; mode is detected from the extension)
+npx pi-translate init examples/sample-article.md \
   --to es:Spanish,fr:French \
   --voice "Clear, matter-of-fact, friendly engineering guide" \
   --out-dir ./translated
 
-# 2. Run the full 6-stage pipeline with any OpenAI-compatible provider
+# 2. Run every step against any OpenAI-compatible endpoint
 export OPENROUTER_API_KEY=...   # or OPENAI_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY
-pi-translate run --work-dir .pi-translate/sample-article --concurrency 15
+npx pi-translate run --work-dir .pi-translate/sample-article --concurrency 15
 
-# Check status or resume an interrupted run
-pi-translate status --work-dir .pi-translate/sample-article
-pi-translate run --work-dir .pi-translate/sample-article
+# Inspect or resume an interrupted run (completed work is never redone)
+npx pi-translate status --work-dir .pi-translate/sample-article
+npx pi-translate run --work-dir .pi-translate/sample-article
 ```
 
-### Custom OpenAI-Compatible Endpoint (Ollama, vLLM, LiteLLM, Alibaba, etc.)
+Outputs land in `<work-dir>/artifacts/<stem>-<code><ext>` (for example `sample-article-es.md`) and are copied to `--out-dir` when given.
+
+### API configuration
+
+| Setting | Flag | Environment |
+|---|---|---|
+| Endpoint | `--api-base` | `PI_TRANSLATE_API_BASE` |
+| Key | `--api-key` | `PI_TRANSLATE_API_KEY` |
+| Main model (analysis, experts, glossary, translation) | `--model` | `PI_TRANSLATE_MODEL` |
+| Fast model (term extraction and localization) | `--fast-model` | `PI_TRANSLATE_FAST_MODEL` |
+
+With no explicit settings, the first key found picks a provider and default models: `OPENROUTER_API_KEY`, then `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`. Local endpoints need no key:
 
 ```bash
-pi-translate run --work-dir .pi-translate/sample-locales \
-  --api-base http://localhost:11434/v1 \
-  --model qwen3:32b \
-  --fast-model qwen3:8b \
-  --concurrency 8
+npx pi-translate run --work-dir .pi-translate/app-locales \
+  --api-base http://localhost:11434/v1 --model qwen3:32b --fast-model qwen3:8b --concurrency 8
 ```
 
-### Reusing a Glossary Across Chapters / Files
-
-```bash
-# Chapter 1 generates .pi-translate/chapter-01/artifacts/glossary.json
-pi-translate init book/01-intro.md --to es:Spanish --format-preset pandoc-typst
-
-# Chapter 2 reuses the exact same canonical glossary
-pi-translate init book/02-architecture.md --to es:Spanish \
-  --format-preset pandoc-typst \
-  --glossary .pi-translate/01-intro/artifacts/glossary.json
-```
+`--concurrency` defaults to 15 for Markdown and 10 for JSON; `--max-retries` (default 5) bounds retries per job.
 
 ---
 
-## Formatting Presets & Custom Guides
+## Multi-file projects and books
 
-| Preset | Best For |
+Give each file its own run, and pass the first run's glossary to the rest so terminology is identical everywhere:
+
+```bash
+# Chapter 3 generates .pi-translate/03-review-culture/artifacts/glossary.json
+npx pi-translate init book/03-review-culture.md --to es:Spanish --format-preset pandoc-typst
+
+# Chapter 4 imports it (the glossary step is marked done)
+npx pi-translate init book/04-feedback-loops.md --to es:Spanish --format-preset pandoc-typst \
+  --glossary .pi-translate/03-review-culture/artifacts/glossary.json
+```
+
+The default work directory is `.pi-translate/<file-slug>`. Pass `--work-dir` when two sources share a basename (for example several `en.json` files). An imported glossary must cover every target language of the new run.
+
+## Formatting presets and custom guides
+
+| Preset | Best for |
 |---|---|
-| `standard` *(default)* | CommonMark / GFM Markdown, docs, blog posts, READMEs, footnotes, inline HTML, YAML frontmatter |
-| `pandoc-typst` | Books built with Pandoc + Typst (`#index[...]{=typst}`, `#parbreak()`, `::: info` callouts, `{#fig-...}`) |
-| `plain` | Plain text prose, transcripts, emails, scripts |
+| `standard` *(default)* | CommonMark/GFM docs, blog posts, READMEs: footnotes, inline HTML, tables, YAML frontmatter |
+| `pandoc-typst` | Pandoc + Typst books: `` `#index[...]`{=typst} ``, `#parbreak()`, `::: info` fenced divs, `{#fig-...}` attributes |
+| `plain` | Plain-text prose, transcripts, emails, scripts |
 
-Need custom rules (MDX components, AsciiDoc, custom shortcodes)? Pass `--format-guide path/to/your-guide.md`.
+For MDX, AsciiDoc, shortcodes, or house style, write a short Markdown guide and pass `--format-guide path/to/guide.md`. It replaces the preset and is snapshotted into the run. See [examples/mdx-format-guide.md](examples/mdx-format-guide.md).
 
 ---
 
-## Workdir Layout
-
-Every run lives in its own isolated, resumable directory (default `.pi-translate/<slug>/`):
+## Run directory
 
 ```text
 .pi-translate/<slug>/
-├── config.json          # Immutable run configuration
-├── status.json          # Pipeline state machine (written solely by `gate`)
-├── translation.db       # SQLite WAL job queue & per-unit results
+├── config.json              # run configuration (written once by init)
+├── status.json              # step state machine (advanced only by gate)
+├── translation.db           # SQLite (WAL) job queue and per-language results
 ├── artifacts/
-│   ├── <source-file>    # Frozen copy of source input
-│   ├── summary.json     # (Markdown) or analysis.json (JSON)
-│   ├── experts.json     # 3 real regional domain experts per target language
-│   ├── glossary.json    # Canonical terminology table (unless skipped)
-│   └── <stem>-<lang>.<ext>  # Verified assembled translations
-└── logs/                # Claimed worker batch files (Pi subagent mode)
+│   ├── <source-file>        # frozen copy of the source
+│   ├── format-guide.md      # snapshot of --format-guide, if given
+│   ├── summary.json         # Markdown (analysis.json for JSON)
+│   ├── experts.json         # 3 real regional experts per target language
+│   ├── glossary.json        # canonical terminology (unless skipped)
+│   └── <stem>-<code><ext>   # verified translated outputs
+└── logs/                    # Pi mode: claimed batches + worker results; API mode: api-run.jsonl,
+                             #   term-extraction.jsonl, term-localization.jsonl, translation.jsonl
 ```
 
----
+## CLI reference
 
-## CLI Command Reference
+All commands accept `--json` for machine-readable stdout and `--flag=value` syntax. Exit codes: `0` success, `1` failure (with `reason` and details), `2` usage error (`reason: "usage-error"` with `--json`).
 
 | Command | Purpose |
 |---|---|
-| `pi-translate init <file> --to <langs>` | Create a new resumable translation workdir |
-| `pi-translate status --work-dir <dir>` | Inspect step states and SQLite job progress |
-| `pi-translate next --work-dir <dir> --json` | Get the next authoritative step to execute |
-| `pi-translate prompt --work-dir <dir> --step <analyze\|experts\|glossary> --json` | Emit ready-to-run prompts for macro LLM steps |
-| `pi-translate submit --work-dir <dir> --step <step> --file <json>` | Validate & save an LLM artifact |
-| `pi-translate prepare --work-dir <dir>` | Deterministically split & enqueue SQLite jobs |
-| `pi-translate batch claim --work-dir <dir> --size 6 --json` | Claim a disjoint batch for a Pi subagent worker |
-| `pi-translate batch save --work-dir <dir> --file <results.json>` | Validate & persist worker translations to SQLite |
-| `pi-translate run --work-dir <dir> [--jobs-only]` | Run via OpenAI-compatible API with bounded concurrency |
-| `pi-translate assemble --work-dir <dir>` | Deterministically reassemble target outputs |
-| `pi-translate gate --work-dir <dir> --step <step>` | Validate outputs & advance `status.json` (3-strike lockout) |
-| `pi-translate presets` | List built-in formatting presets |
-
----
+| `init <file> --to <langs> [options]` | Create a run. Options: `--from`, `--mode auto\|markdown\|json`, `--voice`, `--format-preset`, `--format-guide`, `--glossary`, `--skip-glossary`, `--max-chunk-bytes` (default 8000; `0` = top-level keys only), `--work-dir`, `--out-dir` |
+| `status --work-dir <dir>` | Step states and SQLite job counts |
+| `next --work-dir <dir>` | The next step to run, or `complete: true` |
+| `prompt --work-dir <dir> --step analyze\|experts\|glossary` | Ready-to-run prompts for the macro LLM steps |
+| `submit --work-dir <dir> --step <step> (--file <json> \| --stdin)` | Validate and store an LLM artifact |
+| `prepare --work-dir <dir>` | Split and enqueue jobs |
+| `batch claim --work-dir <dir> [--size N] [--reset-stale]` | Claim a disjoint batch for a worker |
+| `batch save --work-dir <dir> (--file <json> \| --stdin)` | Validate and persist worker results |
+| `run --work-dir <dir> [--jobs-only] [--concurrency N] [--max-retries N] [--model m] [--fast-model m] [--api-base url] [--api-key key]` | Run remaining steps (or only `translate` jobs) through an OpenAI-compatible API |
+| `assemble --work-dir <dir>` | Rebuild translated outputs |
+| `gate --work-dir <dir> --step <step> [--force]` | Validate a step and advance `status.json` |
+| `verify --work-dir <dir>` | Run every preservation check read-only, without touching `status.json` |
+| `reset --work-dir <dir> [--stale] [--failed] [--step <step>]` | Recover: `processing`→`pending` jobs, retry-exhausted `failed` jobs, or unlock a step |
+| `presets` | List built-in formatting presets |
+| `--version`, `--help` | Version and usage |
 
 ## Programmatic API
 
@@ -163,16 +216,24 @@ import { initRun, runApiPipeline, getStatus } from "pi-translate";
 const { workDir } = await initRun({
   sourceFile: "locales/en.json",
   toLanguages: "es:Spanish,ja:Japanese",
-  outDir: "locales",
+  outDir: "locales/translated",
 });
 
 const result = await runApiPipeline(workDir, {
   concurrency: 10,
   apiConfig: { model: "gpt-4.1", fastModel: "gpt-4.1-mini" },
 });
+
+console.log(result.ok, (await getStatus(workDir)).db);
 ```
 
-See [docs/methodology.md](docs/methodology.md) for a full technical explanation of the translation methodology and gate invariants.
+The Pi-mode building blocks (`prepareRun`, `buildStepPrompts`, `submitArtifact`, `claimBatch`, `saveBatchResults`, `assembleRun`, `gateStep`) and the splitters (`segmentMarkdown`, `decomposeJson`, `reassembleJson`, `compareJsonStructure`) are exported too.
+
+## Examples
+
+[examples/](examples/README.md) contains realistic inputs: a short engineering article, a Pandoc/Typst book chapter, an MDX docs page with a custom formatting guide, and two locale files (one small, one deeply nested with ICU plurals, placeholders, HTML, and dotted keys).
+
+See [docs/methodology.md](docs/methodology.md) for the methodology and every gate invariant.
 
 ## License
 

@@ -1,0 +1,128 @@
+{
+  "$schema": "https://example.com/schemas/locale-v3.json",
+  "meta": {
+    "locale": "en-US",
+    "version": 3,
+    "rtl": false,
+    "lastReviewedAt": "2026-11-30",
+    "translators": [],
+    "deprecatedKeys": null
+  },
+  "app": {
+    "name": "Northwind Ledger",
+    "tagline": "Bookkeeping that keeps up with your business.",
+    "beta": true
+  },
+  "nav": {
+    "dashboard": "Dashboard",
+    "invoices": "Invoices",
+    "expenses": "Expenses",
+    "reports": "Reports",
+    "settings": "Settings",
+    "signOut": "Sign out"
+  },
+  "auth.login.title": "Welcome back",
+  "auth.login.subtitle": "Sign in to continue to {{appName}}.",
+  "auth.login.forgotPassword": "Forgot your password?",
+  "auth.errors": {
+    "invalidCredentials": "That email and password combination doesn't match our records.",
+    "locked": "Too many attempts. Try again in %d minutes.",
+    "sso_required": "Your organization requires single sign-on. <a href=\"/sso\" class=\"link\">Continue with SSO</a>."
+  },
+  "dashboard": {
+    "greeting": "Good morning, {firstName}!",
+    "summary": "You have {count, plural, one {# overdue invoice} other {# overdue invoices}} totaling {amount}.",
+    "emptyState": {
+      "title": "No transactions yet",
+      "body": "Connect a bank account or import a CSV file to see your cash flow here.",
+      "cta": "Connect a bank",
+      "secondaryCta": "Import CSV",
+      "illustration": "/static/illustrations/empty-ledger.svg"
+    },
+    "widgets": [
+      {
+        "id": "cash-flow",
+        "title": "Cash flow",
+        "description": "Money in and out over the last 30 days.",
+        "defaultVisible": true,
+        "refreshSeconds": 300
+      },
+      {
+        "id": "ar-aging",
+        "title": "Accounts receivable aging",
+        "description": "Unpaid invoices grouped by how many days they are past due.",
+        "defaultVisible": true,
+        "refreshSeconds": 900
+      },
+      {
+        "id": "top-expenses",
+        "title": "Top expense categories",
+        "description": "Where most of your spending went this month.",
+        "defaultVisible": false,
+        "refreshSeconds": 3600
+      }
+    ]
+  },
+  "invoices": {
+    "statuses": {
+      "DRAFT": "Draft",
+      "SENT": "Sent",
+      "PARTIALLY_PAID": "Partially paid",
+      "PAID": "Paid",
+      "VOID": "Void"
+    },
+    "actions": ["Send reminder", "Record payment", "Duplicate", "Download PDF", "Void invoice"],
+    "reminderTemplate": {
+      "subject": "Reminder: invoice {{invoiceNumber}} is due on {{dueDate}}",
+      "body": "Hi {{clientName}},\n\nThis is a friendly reminder that invoice {{invoiceNumber}} for {{amount}} is due on {{dueDate}}. You can pay online at ${paymentUrl}.\n\nThank you for your business!\n{{senderName}}"
+    },
+    "columns": [
+      { "key": "number", "label": "Invoice #", "width": 120, "sortable": true },
+      { "key": "client", "label": "Client", "width": 240, "sortable": true },
+      { "key": "dueDate", "label": "Due date", "width": 140, "sortable": true },
+      { "key": "amount", "label": "Amount", "width": 140, "sortable": false }
+    ]
+  },
+  "billing": {
+    "currency": "USD",
+    "plans": [
+      {
+        "sku": "NW-STARTER",
+        "name": "Starter",
+        "priceMonthly": 12,
+        "features": ["Up to 50 invoices per month", "One bank connection", "Email support"],
+        "highlight": null
+      },
+      {
+        "sku": "NW-GROWTH",
+        "name": "Growth",
+        "priceMonthly": 39,
+        "features": ["Unlimited invoices", "Five bank connections", "Recurring billing", "Priority chat support"],
+        "highlight": "Most popular"
+      },
+      {
+        "sku": "NW-SCALE",
+        "name": "Scale",
+        "priceMonthly": 99,
+        "features": ["Everything in Growth", "Multi-entity consolidation", "Audit trail exports", "Dedicated accountant onboarding"],
+        "highlight": "Best for finance teams"
+      }
+    ],
+    "trialNotice": "Your free trial ends in %s days. Add a payment method to keep your data.",
+    "legal": "Prices exclude applicable taxes. See our <a href=\"https://example.com/terms\">Terms of Service</a>."
+  },
+  "notifications": {
+    "channels": {},
+    "toast": {
+      "saved": "Changes saved.",
+      "copied": "Copied to clipboard.",
+      "offline": "You're offline. We'll sync your changes when you reconnect."
+    }
+  },
+  "errors": {
+    "404": "We couldn't find that page.",
+    "500": "Something went wrong on our side. Our team has been notified.",
+    "network": "Can't reach the server. Check your connection and try again.",
+    "retryAfter": 30
+  }
+}

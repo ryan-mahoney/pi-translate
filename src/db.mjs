@@ -1,8 +1,33 @@
-import { DatabaseSync } from "node:sqlite";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import crypto from "node:crypto";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { DEFAULT_MAX_RETRIES } from "./constants.mjs";
+
+let cachedSqlite = null;
+
+/**
+ * Lazy-load Node's built-in `node:sqlite` while suppressing ONLY the noisy
+ * `ExperimentalWarning: SQLite` message on stderr (all other warnings stay intact).
+ */
+const loadSqlite = async () => {
+  if (cachedSqlite) return cachedSqlite;
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = (warning, ...args) => {
+    const msg = typeof warning === "string" ? warning : warning?.message || "";
+    const type = typeof args[0] === "string" ? args[0] : warning?.name || args[0]?.type || "";
+    if (msg.includes("SQLite") && (type === "ExperimentalWarning" || !type)) {
+      return;
+    }
+    return origEmitWarning.call(process, warning, ...args);
+  };
+  try {
+    cachedSqlite = await import("node:sqlite");
+    return cachedSqlite;
+  } finally {
+    process.emitWarning = origEmitWarning;
+  }
+};
 
 export const META_DDL = `
   CREATE TABLE IF NOT EXISTS run_meta (
@@ -18,6 +43,7 @@ export const MARKDOWN_DDL = [
     segment_index INTEGER NOT NULL UNIQUE,
     segment_type TEXT NOT NULL,
     segment_content TEXT NOT NULL,
+    separator TEXT,
     passthrough INTEGER NOT NULL DEFAULT 0,
     preceding_context TEXT,
     following_context TEXT,
@@ -76,23 +102,56 @@ export const JSON_DDL = [
 export const dbPathFor = (workDir) => path.join(workDir, "translation.db");
 
 export const openWorkdirDB = async (workDir, { readonly = false } = {}) => {
+  const { DatabaseSync } = await loadSqlite();
   const dbPath = dbPathFor(workDir);
-  if (!readonly) {
-    await mkdir(path.dirname(dbPath), { recursive: true });
+  if (readonly) {
+    // Ensure we never create a missing DB file on a read-only open
+    await stat(dbPath);
+    // Open with PRAGMA query_only = ON when the file/dir is writable so SQLite
+    // cleans up -wal/-shm on close() instead of leaving stale sidecars behind.
+    // Fall back to immutable / readOnly handles on OS-level read-only paths.
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA busy_timeout = 5000");
+      db.exec("PRAGMA query_only = ON");
+      return db;
+    } catch {
+      const hasWal = await stat(`${dbPath}-wal`).then(() => true, () => false);
+      const target = hasWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
+      const db = new DatabaseSync(target, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 5000");
+      } catch {
+        // Ignore on immutable/read-only handles if unsupported
+      }
+      return db;
+    }
   }
-  const db = new DatabaseSync(dbPath, { readOnly: readonly });
-  if (!readonly) {
-    db.exec("PRAGMA journal_mode = WAL");
-    db.exec("PRAGMA foreign_keys = ON");
-    db.exec("PRAGMA busy_timeout = 5000");
-  }
+  await mkdir(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA foreign_keys = ON");
   return db;
+};
+
+const tableHasColumn = (db, tableName, columnName) => {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+    return cols.some((c) => c.name === columnName);
+  } catch {
+    return false;
+  }
 };
 
 export const ensureTables = (db, mode) => {
   const stmts = mode === "markdown" ? MARKDOWN_DDL : mode === "json" ? JSON_DDL : null;
   if (!stmts) throw new Error(`Unknown mode '${mode}'`);
   for (const sql of stmts) db.exec(sql);
+  // Migrate pre-existing markdown DBs cleanly if created before `separator` column existed
+  if (mode === "markdown" && !tableHasColumn(db, "translation_jobs", "separator")) {
+    db.exec(`ALTER TABLE translation_jobs ADD COLUMN separator TEXT`);
+  }
 };
 
 export const setMeta = (db, key, value) => {
@@ -103,6 +162,10 @@ export const setMeta = (db, key, value) => {
 };
 
 export const getMeta = (db, key) => {
+  const exists = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'run_meta'`)
+    .get();
+  if (!exists) return null;
   const row = db.prepare(`SELECT value FROM run_meta WHERE key = ?`).get(key);
   return row ? row.value : null;
 };
@@ -119,7 +182,7 @@ const runTransaction = (db, fn) => {
   }
 };
 
-export const enqueueMarkdownJobs = (db, segments, languageCodes) => {
+export const enqueueMarkdownJobs = (db, segments, languageCodes, { eol = "\n" } = {}) => {
   ensureTables(db, "markdown");
   return runTransaction(db, () => {
     const existing = db.prepare(`SELECT COUNT(*) AS c FROM translation_jobs`).get().c;
@@ -129,9 +192,9 @@ export const enqueueMarkdownJobs = (db, segments, languageCodes) => {
 
     const insertJob = db.prepare(
       `INSERT INTO translation_jobs (
-        id, segment_index, segment_type, segment_content, passthrough,
+        id, segment_index, segment_type, segment_content, separator, passthrough,
         preceding_context, following_context, status, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insertResult = db.prepare(
       `INSERT OR IGNORE INTO translation_results (
@@ -150,6 +213,7 @@ export const enqueueMarkdownJobs = (db, segments, languageCodes) => {
         seg.index,
         seg.type,
         seg.content,
+        typeof seg.separator === "string" ? seg.separator : null,
         isPassthrough,
         seg.precedingContext ?? null,
         seg.followingContext ?? null,
@@ -165,6 +229,8 @@ export const enqueueMarkdownJobs = (db, segments, languageCodes) => {
     }
 
     setMeta(db, "mode", "markdown");
+    setMeta(db, "markdown_eol", eol === "\r\n" ? "\r\n" : "\n");
+    setMeta(db, "empty_source", segments.length === 0 ? "1" : "0");
     return {
       inserted: segments.length,
       existing: 0,
@@ -230,8 +296,28 @@ export const enqueueJsonJobs = (db, { rootType, jobs }, languageCodes) => {
 
 export const resetStaleProcessing = (db, mode) => {
   const table = mode === "markdown" ? "translation_jobs" : "json_translation_jobs";
+  const exists = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table);
+  if (!exists) return 0;
   const res = db
     .prepare(`UPDATE ${table} SET status = 'pending', started_at = NULL WHERE status = 'processing'`)
+    .run();
+  return Number(res.changes ?? 0);
+};
+
+export const resetFailedJobs = (db, mode) => {
+  const table = mode === "markdown" ? "translation_jobs" : "json_translation_jobs";
+  const exists = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table);
+  if (!exists) return 0;
+  const res = db
+    .prepare(
+      `UPDATE ${table}
+       SET status = 'pending', retry_count = 0, error_message = NULL, started_at = NULL
+       WHERE status = 'failed'`
+    )
     .run();
   return Number(res.changes ?? 0);
 };
@@ -254,13 +340,14 @@ export const listRunnableJobs = (
   const statuses = includeProcessing
     ? `('pending', 'failed', 'processing')`
     : `('pending', 'failed')`;
+  const retryCap = Math.max(1, Number(maxRetries) || 1);
   return db
     .prepare(
       `SELECT * FROM ${table}
        WHERE status IN ${statuses} AND retry_count < ?
        ORDER BY ${orderCol}`
     )
-    .all(maxRetries);
+    .all(retryCap);
 };
 
 export const claimJobBatch = (
@@ -270,6 +357,8 @@ export const claimJobBatch = (
 ) => {
   const table = mode === "markdown" ? "translation_jobs" : "json_translation_jobs";
   const orderCol = mode === "markdown" ? "segment_index" : "job_index";
+  const safeSize = Math.max(1, Math.floor(Number(size) || 5));
+  const retryCap = Math.max(1, Number(maxRetries) || 1);
 
   return runTransaction(db, () => {
     const rows = db
@@ -279,7 +368,7 @@ export const claimJobBatch = (
          ORDER BY ${orderCol}
          LIMIT ?`
       )
-      .all(maxRetries, size);
+      .all(retryCap, safeSize);
 
     const markProcessing = db.prepare(
       `UPDATE ${table} SET status = 'processing', started_at = datetime('now') WHERE id = ?`
@@ -450,9 +539,11 @@ export const getJobStats = (db, mode, expectedLanguageCodes = []) => {
 
 export const fetchOrderedResults = (db, mode, languageCode) => {
   if (mode === "markdown") {
+    const hasSep = tableHasColumn(db, "translation_jobs", "separator");
+    const selectSep = hasSep ? ", j.separator" : "";
     return db
       .prepare(
-        `SELECT r.translated_content, j.segment_index, j.segment_type, j.passthrough
+        `SELECT r.translated_content, j.segment_index, j.segment_type, j.passthrough${selectSep}
          FROM translation_results r
          JOIN translation_jobs j ON r.job_id = j.id
          WHERE r.language_code = ?
@@ -489,9 +580,16 @@ export const fetchIncompleteJobIndices = (db, mode) => {
 };
 
 /**
- * Deterministic bounded-concurrency batch runner with retries (matches job-kits runBatch semantics).
+ * Deterministic bounded-concurrency batch runner with retries.
+ * Respects prior `job.retry_count` across resumes so total failures never exceed `maxRetries`.
  */
-export const runBatch = async ({ jobs, processor, concurrency = 10, maxRetries = DEFAULT_MAX_RETRIES, onProgress = null }) => {
+export const runBatch = async ({
+  jobs,
+  processor,
+  concurrency = 10,
+  maxRetries = DEFAULT_MAX_RETRIES,
+  onProgress = null,
+}) => {
   const completed = [];
   const failed = [];
   const limit = Math.max(1, concurrency);
@@ -501,18 +599,38 @@ export const runBatch = async ({ jobs, processor, concurrency = 10, maxRetries =
     while (cursor < jobs.length) {
       const idx = cursor++;
       const job = jobs[idx];
+      const priorRetries = Number.isInteger(job?.retry_count) ? job.retry_count : 0;
+      const totalAllowedAttempts =
+        maxRetries <= 0 ? 1 : Math.max(1, maxRetries - priorRetries);
       let attempt = 0;
-      while (attempt <= maxRetries) {
+      while (attempt < totalAllowedAttempts) {
         try {
           await processor(job, { attempt, index: idx, total: jobs.length });
           completed.push(job);
-          if (onProgress) onProgress({ status: "complete", job, completed: completed.length, failed: failed.length, total: jobs.length });
+          if (onProgress) {
+            onProgress({
+              status: "complete",
+              job,
+              completed: completed.length,
+              failed: failed.length,
+              total: jobs.length,
+            });
+          }
           break;
         } catch (err) {
           attempt += 1;
-          if (attempt > maxRetries) {
+          if (attempt >= totalAllowedAttempts) {
             failed.push({ job, error: err });
-            if (onProgress) onProgress({ status: "failed", job, error: err, completed: completed.length, failed: failed.length, total: jobs.length });
+            if (onProgress) {
+              onProgress({
+                status: "failed",
+                job,
+                error: err,
+                completed: completed.length,
+                failed: failed.length,
+                total: jobs.length,
+              });
+            }
             break;
           }
         }

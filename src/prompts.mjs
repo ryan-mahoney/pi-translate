@@ -11,6 +11,13 @@
  */
 
 export const buildMarkdownSummaryPrompt = ({ content, sourceFilename }) => {
+  // Truncate extremely large documents safely for the macro analysis pass while keeping structure visible
+  const maxChars = 60000;
+  const snippet =
+    content.length > maxChars
+      ? `${content.slice(0, maxChars)}\n\n... [truncated ${content.length - maxChars} additional characters for macro analysis]`
+      : content;
+
   const system = `You are a meticulous content analyst who extracts structured summaries from written works to guide high-craft, meaning-preserving translation.
 
 Respond with valid JSON only. No markdown fences, no commentary.
@@ -24,7 +31,7 @@ Required fields:
 - overall_summary: string (minimum 50 characters capturing the arc, purpose, and tone)`;
 
   const user = `--- DOCUMENT START (${sourceFilename}) ---
-${content}
+${snippet}
 --- DOCUMENT END ---
 
 Analyze this document and produce a structured summary matching the exact JSON schema required.
@@ -32,7 +39,7 @@ Analyze this document and produce a structured summary matching the exact JSON s
 Output schema example:
 {
   "title": "Example Title",
-  "source_filename": "${sourceFilename}",
+  "source_filename": ${JSON.stringify(sourceFilename)},
   "main_themes": [
     "theme one",
     "theme two",
@@ -109,7 +116,8 @@ Required fields:
 - experts: array of exactly 3 objects, each with:
   - name: string (full name of real person)
   - known_for: string (minimum 10 characters describing their real contribution/expertise)
-  - region: string (geographic region where they are based)`;
+  - region: string (geographic region where they are based)
+  - evidence: string (minimum 10 characters citing one concrete, verifiable public anchor such as a named book/paper, specific organization and role, open-source project/handle, or public URL)`;
 
   let contextBlock;
   if (mode === "json") {
@@ -151,7 +159,8 @@ Output as JSON with this exact structure:
     {
       "name": "<full name>",
       "known_for": "<their specific contribution or expertise>",
-      "region": "<their geographic region>"
+      "region": "<their geographic region>",
+      "evidence": "<concrete public anchor: named book/paper, org + role, project, or URL>"
     }
   ]
 }`;

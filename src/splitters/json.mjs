@@ -1,5 +1,20 @@
 import { DEFAULT_MAX_CHUNK_BYTES, NON_TRANSLATABLE_JSON_TYPES } from "../constants.mjs";
 
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+const setOwnProp = (container, key, value) => {
+  if (Array.isArray(container) && typeof key === "number") {
+    container[key] = value;
+    return;
+  }
+  Object.defineProperty(container, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+};
+
 export const classifyJsonType = (value) => {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
@@ -21,7 +36,7 @@ export const containsTranslatableString = (value) => {
 
 const byteSize = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
-const formatPathLabel = (segments, sliceRange = null) => {
+export const formatPathLabel = (segments, sliceRange = null) => {
   if (segments.length === 0 && !sliceRange) return "$";
   let label = "";
   for (const seg of segments) {
@@ -44,8 +59,9 @@ const formatPathLabel = (segments, sliceRange = null) => {
  *
  * - Default behavior: one job per top-level key (exact parity with job-kits json-translation-1).
  * - Smart chunking: if an object or array exceeds `maxChunkBytes` (default 8000 bytes),
- *   recursively subdivides objects by key and arrays by index slices so every unit fits
- *   comfortably in LLM context while reassembling losslessly.
+ *   recursively subdivides objects by key (including single-key oversized wrappers) and
+ *   arrays by index slices (including single-element oversized containers) so every unit
+ *   fits comfortably in LLM context while reassembling losslessly.
  * - Pass `maxChunkBytes: 0` (or `Infinity`) to disable subdivision and strictly keep top-level keys.
  */
 export const decomposeJson = (jsonData, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES } = {}) => {
@@ -85,8 +101,7 @@ export const decomposeJson = (jsonData, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTE
 
     if (valueType === "object") {
       const keys = Object.keys(value);
-      const shouldSplit =
-        keys.length > 0 && (isRoot || (keys.length > 1 && byteSize(value) > limit));
+      const shouldSplit = keys.length > 0 && (isRoot || byteSize(value) > limit);
 
       if (!shouldSplit) {
         pushJob({ kind: isRoot ? "root" : "value", path: currentPath }, value);
@@ -100,10 +115,18 @@ export const decomposeJson = (jsonData, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTE
     }
 
     if (valueType === "array") {
-      const shouldSplit =
-        value.length > 1 && (byteSize(value) > limit || (isRoot && byteSize(value) > limit));
+      if (byteSize(value) <= limit) {
+        pushJob({ kind: isRoot ? "root" : "value", path: currentPath }, value);
+        return;
+      }
 
-      if (!shouldSplit) {
+      // Single-element oversized container: descend directly into element 0
+      if (value.length === 1) {
+        const onlyType = classifyJsonType(value[0]);
+        if (onlyType === "object" || onlyType === "array") {
+          decomposeValue(value[0], [...currentPath, 0], false);
+          return;
+        }
         pushJob({ kind: isRoot ? "root" : "value", path: currentPath }, value);
         return;
       }
@@ -132,8 +155,9 @@ export const decomposeJson = (jsonData, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTE
       for (let i = 0; i < value.length; i += 1) {
         const elem = value[i];
         const elemBytes = byteSize(elem);
+        const elemType = classifyJsonType(elem);
 
-        if (elemBytes > limit && (classifyJsonType(elem) === "object" || classifyJsonType(elem) === "array")) {
+        if (elemBytes > limit && (elemType === "object" || elemType === "array")) {
           // Flush accumulated small elements first
           flushSlice(i);
           // Recursively decompose this oversized element at [...currentPath, i]
@@ -168,13 +192,16 @@ export const decomposeJson = (jsonData, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTE
   };
 };
 
-const ensureContainerAt = (root, pathSegments) => {
+const ensureContainerAt = (root, pathSegments, leafIsIndex = false) => {
   let cursor = root;
   for (let i = 0; i < pathSegments.length; i += 1) {
     const seg = pathSegments[i];
-    const nextSeg = pathSegments[i + 1];
-    if (cursor[seg] === undefined) {
-      cursor[seg] = typeof nextSeg === "number" ? [] : {};
+    const nextIsIndex =
+      i + 1 < pathSegments.length
+        ? typeof pathSegments[i + 1] === "number"
+        : leafIsIndex;
+    if (!hasOwn(cursor, seg)) {
+      setOwnProp(cursor, seg, nextIsIndex ? [] : {});
     }
     cursor = cursor[seg];
   }
@@ -182,7 +209,7 @@ const ensureContainerAt = (root, pathSegments) => {
 };
 
 /**
- * Losslessly reassemble translated jobs back into the original JSON structure.
+ * Losslessly and prototype-safely reassemble translated jobs back into the original JSON structure.
  *
  * @param {Array<{ path_json: string, translated_value: string }>} rows ordered by job_index
  * @param {"object" | "array" | "string" | "number" | "boolean" | "null"} rootType
@@ -209,8 +236,8 @@ export const reassembleJson = (rows, rootType = "object") => {
     if (spec.kind === "value") {
       const parentPath = spec.path.slice(0, -1);
       const leafKey = spec.path[spec.path.length - 1];
-      const parent = ensureContainerAt(root, parentPath);
-      parent[leafKey] = parsedValue;
+      const parent = ensureContainerAt(root, parentPath, typeof leafKey === "number");
+      setOwnProp(parent, leafKey, parsedValue);
       continue;
     }
 
@@ -232,9 +259,9 @@ export const reassembleJson = (rows, rootType = "object") => {
       } else {
         const parentPath = spec.path.slice(0, -1);
         const arrayKey = spec.path[spec.path.length - 1];
-        const parent = ensureContainerAt(root, parentPath);
-        if (!Array.isArray(parent[arrayKey])) {
-          parent[arrayKey] = [];
+        const parent = ensureContainerAt(root, parentPath, typeof arrayKey === "number");
+        if (!hasOwn(parent, arrayKey) || !Array.isArray(parent[arrayKey])) {
+          setOwnProp(parent, arrayKey, []);
         }
         targetArray = parent[arrayKey];
       }
@@ -300,8 +327,8 @@ export const compareJsonStructure = (source, translated, pathPrefix = "$") => {
   if (srcType === "object") {
     const srcKeys = Object.keys(source);
     const dstKeys = Object.keys(translated);
-    const missing = srcKeys.filter((k) => !Object.prototype.hasOwnProperty.call(translated, k));
-    const extra = dstKeys.filter((k) => !Object.prototype.hasOwnProperty.call(source, k));
+    const missing = srcKeys.filter((k) => !hasOwn(translated, k));
+    const extra = dstKeys.filter((k) => !hasOwn(source, k));
     if (missing.length > 0 || extra.length > 0) {
       findings.push({
         kind: "key-mismatch",
@@ -311,9 +338,12 @@ export const compareJsonStructure = (source, translated, pathPrefix = "$") => {
       });
     }
     for (const key of srcKeys) {
-      if (Object.prototype.hasOwnProperty.call(translated, key)) {
+      if (hasOwn(translated, key)) {
+        const keyPath = /^[a-zA-Z_$][a-zA-Z0-9_$-]*$/.test(key)
+          ? `${pathPrefix}.${key}`
+          : `${pathPrefix}[${JSON.stringify(key)}]`;
         findings.push(
-          ...compareJsonStructure(source[key], translated[key], `${pathPrefix}.${key}`)
+          ...compareJsonStructure(source[key], translated[key], keyPath)
         );
       }
     }

@@ -1,19 +1,31 @@
 {
   "name": "pi-translate",
   "version": "0.1.0",
-  "description": "Context-aware, meaning-preserving LLM translation for Markdown/large content files and structured JSON — orchestrated by a Pi skill or standalone CLI.",
+  "description": "Context-aware, meaning-preserving LLM translation for Markdown/large content files and structured JSON — orchestrated by a Pi skill or a standalone zero-dependency CLI.",
   "type": "module",
   "license": "MIT",
   "author": "Ryan Mahoney",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryan-mahoney/pi-translate.git"
+  },
+  "homepage": "https://github.com/ryan-mahoney/pi-translate#readme",
+  "bugs": {
+    "url": "https://github.com/ryan-mahoney/pi-translate/issues"
+  },
   "keywords": [
     "pi-package",
     "pi",
     "pi-coding-agent",
+    "pi-subagents",
+    "skill",
     "translation",
+    "localization",
     "i18n",
     "l10n",
     "markdown",
     "json",
+    "glossary",
     "llm",
     "cli"
   ],
@@ -23,8 +35,10 @@
   "bin": {
     "pi-translate": "./bin/pi-translate.mjs"
   },
+  "main": "./src/index.mjs",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json"
   },
   "files": [
     "bin/",
@@ -42,6 +56,11 @@
   "pi": {
     "skills": [
       "./skills"
-    ]
+    ],
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    }
   }
 }

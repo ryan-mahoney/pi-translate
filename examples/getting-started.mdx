@@ -1,0 +1,38 @@
+---
+title: Getting started with Northwind Ledger
+description: Create a workspace, connect a bank account, and send your first invoice in under ten minutes.
+sidebar_position: 1
+---
+
+import { Callout, Tabs, Tab, ApiBadge } from "@northwind/docs-components";
+
+# Getting started
+
+This guide walks you through creating a **workspace**, connecting your first bank account, and sending an invoice. Most teams finish it in under ten minutes.
+
+<Callout type="tip">If you are migrating from another tool, import your client list first so invoices fill in automatically.</Callout>
+
+## Create a workspace
+
+A workspace holds your books for one legal entity. Open **Settings → Workspaces** and choose **New workspace**. Pick your base currency carefully: it cannot be changed after the first transaction is recorded.
+
+## Send your first invoice
+
+<Tabs>
+<Tab label="Dashboard">
+
+Select **Invoices → New invoice**, choose a client, add line items, and press **Send**. The client receives an email with a secure payment link.
+
+</Tab>
+<Tab label="Command line">
+
+```bash
+northwind invoices create --client "Acme Corp" --amount 1250.00 --due 2027-01-31 --send
+```
+
+</Tab>
+</Tabs>
+
+You can also create invoices programmatically: <ApiBadge method="POST" path="/v1/invoices" /> accepts the same fields as the dashboard form. See the [API reference](https://docs.example.com/api/invoices) for every option.
+
+<Callout type="warning" title="Before you go live">Double-check your tax settings. Invoices sent with the wrong tax rate must be voided and re-issued.</Callout>
