@@ -1,0 +1,29 @@
+{
+  "meta": {
+    "version": 2,
+    "public": true,
+    "deprecatedAt": null
+  },
+  "hero": {
+    "headline": "Ship reliable software without burning out your team",
+    "subheadline": "Welcome back, {{userName}} — you have {count} active reviews waiting.",
+    "cta": "Open dashboard"
+  },
+  "features": [
+    {
+      "id": 101,
+      "title": "Context-aware translations",
+      "description": "Preserve domain terminology and author voice across every locale.",
+      "enabled": true
+    },
+    {
+      "id": 102,
+      "title": "Zero key drift",
+      "description": "Object keys, numbers, booleans, and placeholders stay untouched.",
+      "enabled": true
+    }
+  ],
+  "footer": {
+    "copyright": "Built for engineering teams worldwide."
+  }
+}
